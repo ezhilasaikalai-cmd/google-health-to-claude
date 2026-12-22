@@ -1,0 +1,249 @@
+diff --git a/package.json b/package.json
+index 101995c..73f1b64 100644
+--- a/package.json
++++ b/package.json
+@@ -17,24 +17,25 @@
+     "format": "biome format --write .",
+     "setup:google": "tsx scripts/setup-google.ts",
+     "probe:google": "tsx scripts/probe-google-health.ts",
+-    "verify:provider": "tsx scripts/verify-provider.ts"
++    "verify:provider": "tsx scripts/verify-provider.ts",
++    "setup:secrets": "tsx scripts/setup-secrets.ts"
+   },
+   "engines": {
+     "node": ">=20"
+   },
+   "dependencies": {
+-    "@hono/mcp": "^0.2",
+-    "@modelcontextprotocol/sdk": "^1.29.0",
+-    "hono": "^4.7.0",
+-    "zod": "^3.25.0"
++    "@hono/mcp": "0.2.5",
++    "@modelcontextprotocol/sdk": "1.32.3",
++    "hono": "4.13.28",
++    "zod": "3.25.76"
+   },
+   "devDependencies": {
+-    "@biomejs/biome": "^2",
+-    "@cloudflare/workers-types": "^4.20260421.1",
+-    "@types/node": "^22",
+-    "tsx": "^4",
+-    "typescript": "^5.7",
+-    "vitest": "^2",
+-    "wrangler": "^4"
++    "@biomejs/biome": "2.4.12",
++    "@cloudflare/workers-types": "4.20260421.1",
++    "@types/node": "22.19.17",
++    "tsx": "4.21.0",
++    "typescript": "5.9.3",
++    "vitest": "2.1.9",
++    "wrangler": "4.176.2"
+   }
+ }
+diff --git a/scripts/setup-google.ts b/scripts/setup-google.ts
+index f568b16..b48f451 100644
+--- a/scripts/setup-google.ts
++++ b/scripts/setup-google.ts
+@@ -4,11 +4,11 @@
+  *
+  *   export GOOGLE_CLIENT_ID=...
+  *   export GOOGLE_CLIENT_SECRET=...
+- *   pnpm run setup:google
++ *   npm run setup:google
+  *
+  * Starts a localhost callback server, walks the Authorization Code + PKCE flow
+- * in the system browser, exchanges the code for tokens, and prints the exact
+- * `wrangler` commands that move them into Workers KV / Secrets.
++ * in the system browser, exchanges the code for tokens, and stores them in Workers KV
++ * without displaying them.
+  *
+  * The Worker never runs this path. Google blocks OAuth inside embedded
+  * WebViews (`disallowed_useragent`), which is exactly what Claude mobile would
+@@ -20,6 +20,7 @@ import { createHash, randomBytes } from 'node:crypto';
+ import http from 'node:http';
+ import { z } from 'zod';
+ import { envPath, loadEnv } from './load-env';
++import { storeTokens } from './store-tokens';
+ 
+ loadEnv();
+ 
+@@ -38,11 +39,8 @@ const CALLBACK_PATH = '/google/callback';
+  */
+ const SCOPES = [
+   'https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly',
+-  'https://www.googleapis.com/auth/googlehealth.activity_and_fitness.writeonly',
+   'https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly',
+-  'https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.writeonly',
+   'https://www.googleapis.com/auth/googlehealth.sleep.readonly',
+-  'https://www.googleapis.com/auth/googlehealth.sleep.writeonly',
+   'https://www.googleapis.com/auth/googlehealth.nutrition.readonly',
+   'https://www.googleapis.com/auth/googlehealth.nutrition.writeonly',
+   'https://www.googleapis.com/auth/googlehealth.profile.readonly',
+@@ -201,7 +199,7 @@ function printSetupHelp(): void {
+   console.error('  4. Create an OAuth client ID, application type "Desktop app":');
+   console.error('     https://console.cloud.google.com/apis/credentials');
+   console.error('  5. Put them in .env and run this again:');
+-  console.error('     pnpm run setup:google');
++  console.error('     npm run setup:google');
+ }
+ 
+ async function main(): Promise<void> {
+@@ -271,38 +269,14 @@ async function main(): Promise<void> {
+     }
+   }
+   console.log('');
+-  console.log('Next: push these to Cloudflare Workers.');
+-  console.log('──────────────────────────────────────');
+-  console.log('');
+-  console.log('1) One-time KV namespaces (skip if they already exist):');
+-  console.log('   pnpm wrangler kv namespace create TOKENS');
+-  console.log('   pnpm wrangler kv namespace create CACHE');
+-  console.log('   # paste the returned ids into wrangler.toml');
+-  console.log('');
+-  console.log('2) Secrets:');
+-  console.log('   pnpm wrangler secret put GOOGLE_CLIENT_ID');
+-  console.log(`     ↳ value: ${clientId}`);
+-  console.log('   pnpm wrangler secret put GOOGLE_CLIENT_SECRET');
+-  console.log('     ↳ value: <your OAuth client secret>');
+-  console.log('   pnpm wrangler secret put MCP_SHARED_SECRET');
+-  console.log('     ↳ value: openssl rand -hex 32');
+-  console.log('');
+-  console.log('3) Tokens into the TOKENS KV namespace (--remote is required):');
+-  console.log(
+-    `   pnpm wrangler kv key put --remote --binding=TOKENS google_refresh_token '${tokens.refresh_token}'`,
+-  );
+-  console.log(
+-    `   pnpm wrangler kv key put --remote --binding=TOKENS google_access_token '${tokens.access_token}'`,
+-  );
+-  console.log(
+-    `   pnpm wrangler kv key put --remote --binding=TOKENS google_expires_at '${expiresAt}'`,
+-  );
+-  console.log('');
+-  console.log('4) Verify the token actually reads your data:');
+-  console.log(`   GOOGLE_ACCESS_TOKEN='${tokens.access_token}' pnpm run probe:google`);
+-  console.log('');
+-  console.log('5) Deploy: pnpm deploy');
++  console.log('Storing the tokens in Cloudflare (values are not displayed)…');
++  storeTokens({
++    google_refresh_token: tokens.refresh_token,
++    google_access_token: tokens.access_token,
++    google_expires_at: String(expiresAt),
++  });
+   console.log('');
++  console.log('All done. The tokens are stored; there is nothing to copy.');
+ }
+ 
+ main().catch((err) => {
+diff --git a/scripts/setup-secrets.ts b/scripts/setup-secrets.ts
+new file mode 100644
+index 0000000..be1406a
+--- /dev/null
++++ b/scripts/setup-secrets.ts
+@@ -0,0 +1,53 @@
++/**
++ * Stores the Worker's three secrets without displaying them.
++ *
++ * Reads the Google client ID and secret from .env, generates a new
++ * MCP_SHARED_SECRET, copies it to the clipboard so it can be saved in a
++ * password manager, and sends all three to Cloudflare over stdin.
++ */
++import { spawnSync } from 'node:child_process';
++import { randomBytes } from 'node:crypto';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++import { envPath, loadEnv } from './load-env';
++
++loadEnv();
++
++const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
++const WRANGLER = path.join(ROOT, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
++const CLIPBOARD_COMMAND = 'clip';
++
++const clientId = process.env.GOOGLE_CLIENT_ID;
++const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
++if (!clientId || !clientSecret) {
++  console.error(`GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set in ${envPath}`);
++  process.exit(1);
++}
++
++const sharedSecret = randomBytes(32).toString('hex');
++
++console.log('Storing three secrets in Cloudflare (values are not displayed)…');
++const stored = spawnSync(process.execPath, [WRANGLER, 'secret', 'bulk'], {
++  cwd: ROOT,
++  encoding: 'utf8',
++  input: JSON.stringify({
++    GOOGLE_CLIENT_ID: clientId,
++    GOOGLE_CLIENT_SECRET: clientSecret,
++    MCP_SHARED_SECRET: sharedSecret,
++  }),
++  env: { ...process.env, WRANGLER_HIDE_BANNER: 'true' },
++});
++if (stored.status !== 0) {
++  console.error(`Could not store the secrets:\n${stored.stderr || stored.stdout || stored.error}`);
++  process.exit(1);
++}
++
++const copied = spawnSync(CLIPBOARD_COMMAND, { input: sharedSecret });
++if (copied.status !== 0) {
++  console.error('The secrets were stored, but the clipboard copy failed. Run this again.');
++  process.exit(1);
++}
++
++console.log('');
++console.log('All done. Your connector secret is on the clipboard.');
++console.log('Paste it into your password manager now, before copying anything else.');
+diff --git a/scripts/store-tokens.ts b/scripts/store-tokens.ts
+new file mode 100644
+index 0000000..e902fbc
+--- /dev/null
++++ b/scripts/store-tokens.ts
+@@ -0,0 +1,33 @@
++import { spawnSync } from 'node:child_process';
++import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++
++const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
++const WRANGLER = path.join(ROOT, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
++
++/**
++ * Writes values to the remote TOKENS namespace without printing them or
++ * putting them on a command line. The temporary file is always removed.
++ */
++export function storeTokens(values: Record<string, string>): void {
++  const dir = mkdtempSync(path.join(tmpdir(), 'ghealth-'));
++  try {
++    const file = path.join(dir, 'value');
++    for (const [key, value] of Object.entries(values)) {
++      writeFileSync(file, value, { mode: 0o600 });
++      const res = spawnSync(
++        process.execPath,
++        [WRANGLER, 'kv', 'key', 'put', '--remote', '--binding=TOKENS', key, '--path', file],
++        { cwd: ROOT, encoding: 'utf8', env: { ...process.env, WRANGLER_HIDE_BANNER: 'true' } },
++      );
++      if (res.status !== 0) {
++        throw new Error(`Could not store ${key} in Cloudflare:\n${res.stderr || res.error}`);
++      }
++      console.log(`  ✓ stored ${key}`);
++    }
++  } finally {
++    rmSync(dir, { recursive: true, force: true });
++  }
++}
+diff --git a/wrangler.toml.example b/wrangler.toml.example
+index 2fa4283..ed38b50 100644
+--- a/wrangler.toml.example
++++ b/wrangler.toml.example
+@@ -10,8 +10,8 @@ workers_dev = true
+ preview_urls = false
+ 
+ [vars]
+-# Anthropic's published outbound CIDR for Claude → MCP server connections.
+-ALLOWED_CIDRS = "160.79.104.0/21"
++# Anthropic's published outbound CIDRs for Claude → MCP server connections.
++ALLOWED_CIDRS = "160.79.104.0/21,153.61.208.0/20"
+ 
+ # Which backend to serve: "google" (default) or "fitbit".
+ # The legacy Fitbit Web API is being decommissioned in September 2026; leave
